@@ -88,7 +88,7 @@ from shared import extra_settings
 import torch
 import gc
 import traceback
-import math 
+import math
 import typing
 import inspect
 from shared.utils import prompt_parser
@@ -327,6 +327,76 @@ def get_state_model_type(state):
 def compute_sliding_window_no(current_video_length, sliding_window_size, discard_last_frames, reuse_frames):
     left_after_first_window = current_video_length - sliding_window_size + discard_last_frames
     return 1 + math.ceil(left_after_first_window / (sliding_window_size - discard_last_frames - reuse_frames))
+
+def _wgp_trace_path():
+    path = os.environ.get("WAN2GP_WINDOW_TRACE_JSONL", "").strip()
+    return path if len(path) > 0 else None
+
+def _wgp_tensor_summary(tensor):
+    if tensor is None:
+        return None
+    if not torch.is_tensor(tensor):
+        return {"type": type(tensor).__name__}
+    summary = {
+        "shape": list(tensor.shape),
+        "dtype": str(tensor.dtype),
+        "device": str(tensor.device),
+    }
+    if os.environ.get("WAN2GP_WINDOW_TRACE_TENSOR_STATS", "0").lower() in {"1", "true", "yes", "on"}:
+        try:
+            probe = tensor.detach()
+            if probe.numel() > 0:
+                if not torch.is_floating_point(probe):
+                    probe = probe.float()
+                if probe.device.type != "cpu":
+                    probe = probe.cpu()
+                summary.update({
+                    "min": float(probe.min().item()),
+                    "max": float(probe.max().item()),
+                    "mean": float(probe.mean().item()),
+                })
+        except Exception as e:
+            summary["stats_error"] = str(e)
+    return summary
+
+def _wgp_trace_event(event, **payload):
+    path = _wgp_trace_path()
+    if path is None:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "ts": datetime.fromtimestamp(time.time()).isoformat(timespec="milliseconds"),
+            "event": event,
+            **payload,
+        }
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, default=str, sort_keys=True) + "\n")
+    except Exception as e:
+        print(f"[WanGP Trace] failed to write {event}: {e}")
+
+def _wgp_trace_save_frame(label, tensor, window_no, frame_index):
+    out_dir = os.environ.get("WAN2GP_WINDOW_TRACE_FRAMES_DIR", "").strip()
+    if len(out_dir) == 0 or tensor is None or not torch.is_tensor(tensor) or tensor.ndim != 4:
+        return None
+    try:
+        frame_count = int(tensor.shape[1])
+        if frame_count <= 0:
+            return None
+        if frame_index < 0:
+            frame_index = frame_count + frame_index
+        frame_index = max(0, min(frame_count - 1, int(frame_index)))
+        os.makedirs(out_dir, exist_ok=True)
+        frame_tensor = tensor[:, frame_index].detach().cpu()
+        if frame_tensor.dtype == torch.uint8:
+            frame_tensor = frame_tensor.float().div_(127.5).sub_(1.0)
+        filename = f"window_{int(window_no):03d}_{label}_frame_{frame_index:04d}.jpg"
+        path = os.path.join(out_dir, filename)
+        save_image(frame_tensor, save_file=path)
+        return path
+    except Exception as e:
+        print(f"[WanGP Trace] failed to save frame probe {label}: {e}")
+        return None
 
 def clean_image_list(gradio_list):
     if not isinstance(gradio_list, list): gradio_list = [gradio_list]
@@ -6885,6 +6955,30 @@ def generate_video(
         current_video_length = sliding_window_size
     else:
         initial_total_windows = 1
+    _wgp_trace_event(
+        "generation_plan",
+        model_type=model_type,
+        base_model_type=base_model_type,
+        prompt=prompt,
+        video_prompt_type=video_prompt_type,
+        default_requested_frames_to_generate=default_requested_frames_to_generate,
+        first_window_video_length=current_video_length,
+        sliding_window=sliding_window,
+        sliding_window_size=sliding_window_size,
+        sliding_window_overlap=sliding_window_overlap,
+        reuse_frames=reuse_frames,
+        discard_last_frames=discard_last_frames,
+        initial_total_windows=initial_total_windows,
+        latent_size=latent_size,
+        fps=fps,
+        width=width,
+        height=height,
+        num_inference_steps=num_inference_steps,
+        guidance_scale=guidance_scale,
+        flow_shift=flow_shift,
+        skip_steps_cache_type=skip_steps_cache_type,
+        skip_steps_multiplier=skip_steps_multiplier,
+    )
 
     first_window_video_length = current_video_length
     original_prompts = prompts.copy()
@@ -7021,6 +7115,28 @@ def generate_video(
             aligned_guide_start_frame = guide_start_frame - alignment_shift
             aligned_guide_end_frame = guide_end_frame - alignment_shift
             aligned_window_start_frame = window_start_frame - alignment_shift  
+            window_trace_start_time = time.time()
+            _wgp_trace_event(
+                "window_start",
+                window_no=window_no,
+                total_windows=total_windows,
+                current_video_length=current_video_length,
+                requested_frames_to_generate=requested_frames_to_generate,
+                num_frames_generated=num_frames_generated,
+                guide_start_frame=guide_start_frame,
+                guide_end_frame=guide_end_frame,
+                window_start_frame=window_start_frame,
+                aligned_guide_start_frame=aligned_guide_start_frame,
+                aligned_guide_end_frame=aligned_guide_end_frame,
+                aligned_window_start_frame=aligned_window_start_frame,
+                reuse_frames=reuse_frames,
+                discard_last_frames=discard_last_frames,
+                source_video_overlap_frames_count=source_video_overlap_frames_count,
+                source_video_frames_count=source_video_frames_count,
+                pre_video_guide=_wgp_tensor_summary(pre_video_guide),
+                overlapped_latents=_wgp_tensor_summary(overlapped_latents),
+                return_latent_slice=str(return_latent_slice),
+            )
             input_waveform, input_waveform_sample_rate = None, 0
             if full_audio_guide_waveform is not None:
                 input_waveform, input_waveform_sample_rate = full_audio_guide_waveform, full_audio_guide_sample_rate
@@ -7438,6 +7554,16 @@ def generate_video(
                     verbose_level=verbose_level,
                     **extra_generate_kwargs,
                 )
+                _wgp_trace_event(
+                    "window_model_return",
+                    window_no=window_no,
+                    elapsed_seconds=round(time.time() - window_trace_start_time, 3),
+                    samples_type=type(samples).__name__ if samples is not None else None,
+                    sample_tensor=_wgp_tensor_summary(samples.get("x", None) if isinstance(samples, dict) else samples),
+                    latent_slice=_wgp_tensor_summary(samples.get("latent_slice", None) if isinstance(samples, dict) else None),
+                    bgra_frames_present=isinstance(samples, dict) and samples.get("BGRA_frames", None) is not None,
+                    audio_present=isinstance(samples, dict) and samples.get("audio", None) is not None,
+                )
                 if pid_upsampler_session is not None and not pid_persistent:
                     release_pid_models()
                     pid_upsampler_session = None
@@ -7525,6 +7651,13 @@ def generate_video(
                 send_cmd("output")  
             else:
                 sample = samples.cpu()
+                _wgp_trace_event(
+                    "window_sample_received",
+                    window_no=window_no,
+                    sample=_wgp_tensor_summary(sample),
+                    post_decode_pre_trim=post_decode_pre_trim,
+                    sample_is_hdr=sample_is_hdr,
+                )
                 stop_current_sample = stop_sample_scheduled or (not (is_image or audio_only) and sample.shape[1] < current_video_length)
                 # if True: # for testing
                 #     torch.save(sample, "output.pt")
@@ -7554,6 +7687,14 @@ def generate_video(
                     pre_video_guide_is_hdr = sample_is_hdr
                     if pre_video_guide.dtype == torch.uint8:
                         pre_video_guide =  pre_video_guide.float().div_(127.5).sub_(1.0)
+                    _wgp_trace_event(
+                        "window_overlap_prepared",
+                        window_no=window_no,
+                        guide_start_frame=guide_start_frame,
+                        sample_after_discard=_wgp_tensor_summary(sample),
+                        pre_video_guide=_wgp_tensor_summary(pre_video_guide),
+                        saved_pre_video_last_frame=_wgp_trace_save_frame("pre_video_guide_last", pre_video_guide, window_no, -1),
+                    )
                 if not (audio_only or is_image):                    
                     if not sample_is_hdr:
                         sample = _video_tensor_to_uint8_chunk_inplace(sample)
@@ -7588,6 +7729,14 @@ def generate_video(
                     guide_start_frame -= reuse_frames 
                     if generated_audio is not None:
                         generated_audio = truncate_audio( generated_audio, reuse_frames, 0, fps, output_audio_sampling_rate,)
+                    _wgp_trace_event(
+                        "window_overlap_removed",
+                        window_no=window_no,
+                        removed_start_frames=reuse_frames,
+                        guide_start_frame=guide_start_frame,
+                        sample_after_overlap_removal=_wgp_tensor_summary(sample),
+                        saved_first_unique_frame=_wgp_trace_save_frame("first_unique", sample, window_no, 0),
+                    )
 
                 num_frames_generated = guide_start_frame - (source_video_frames_count - source_video_overlap_frames_count) 
                 if drop_generated_audio: generated_audio = None
@@ -7639,6 +7788,16 @@ def generate_video(
                     frames_already_processed_count += sample.shape[1]
                     output_video_frames = frames_already_processed
                     output_frame_count = frames_already_processed_count
+                    _wgp_trace_event(
+                        "window_frames_appended",
+                        window_no=window_no,
+                        appended_frames=int(output_video_frames[-1].shape[1]),
+                        frames_already_processed_count=frames_already_processed_count,
+                        chunks_accumulated=len(frames_already_processed),
+                        output_frame_count=output_frame_count,
+                        num_frames_generated=num_frames_generated,
+                        saved_appended_last_frame=_wgp_trace_save_frame("appended_last", output_video_frames[-1], window_no, -1),
+                    )
                     sample = None
                     any_mmaudio = postprocess_audio == "mmaudio" and mmaudio_enabled and output_frame_count >= fps
                 time_flag = datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d-%Hh%Mm%Ss")
@@ -7775,6 +7934,16 @@ def generate_video(
                 configs["creation_timestamp"] = int(end_time)
                 # if sample_is_image: configs["is_image"] = True
                 record_file_metadata(video_path, configs, is_image, audio_only, gen, embedded_images=embedded_images, replace_last_file=sliding_window and window_no > 1 and not server_config.get("keep_intermediate_sliding_windows", 1))
+                _wgp_trace_event(
+                    "window_output_saved",
+                    window_no=window_no,
+                    video_path=video_path,
+                    output_frame_count=output_frame_count,
+                    generation_time_seconds=round(end_time-start_time, 3),
+                    window_elapsed_seconds=round(time.time() - window_trace_start_time, 3),
+                    sliding_window=sliding_window,
+                    replace_last_file=sliding_window and window_no > 1 and not server_config.get("keep_intermediate_sliding_windows", 1),
+                )
                 if api_return_video_uint8 or api_return_audio or return_flashvsr_continue_cache:
                     media_type = "audio" if audio_only else ("image" if is_image else "video")
                     artifact_audio = output_new_audio_data if api_return_audio else None
