@@ -1207,18 +1207,25 @@ def load_unload_models(state = None, selected = True, force = False):
             sam_checkpoint = None
             ensure_selected_matanyone_assets(server_config_ref)
 
-            transfer_stream = torch.cuda.Stream()
-            with torch.cuda.stream(transfer_stream):
+            if torch.cuda.is_available():
+                transfer_stream = torch.cuda.Stream()
+                stream_context = torch.cuda.stream(transfer_stream)
+            else:
+                stream_context = nullcontext()
+
+            with stream_context:
                 # initialize sams
-                major, minor = torch.cuda.get_device_capability(arg_device)
-                if  major < 8:
-                    bfloat16_supported = False
+                if torch.cuda.is_available():
+                    major, minor = torch.cuda.get_device_capability(arg_device)
+                    bfloat16_supported = major >= 8
+                    sam_dtype = torch.bfloat16
                 else:
-                    bfloat16_supported = True
+                    bfloat16_supported = False
+                    sam_dtype = torch.float32
 
                 model = MaskGenerator(sam_checkpoint, "cpu")
-                model.samcontroler.sam_controler.model.to("cpu").to(torch.bfloat16).to(arg_device)
-                model_in_GPU = True
+                model.samcontroler.sam_controler.model.to("cpu").to(sam_dtype).to(arg_device)
+                model_in_GPU = arg_device != "cpu"
                 matanyone_model, loaded_matanyone_version, _ = load_selected_matanyone_model(server_config_ref)
                 # pipe ={"mat" : matanyone_model, "sam" :model.samcontroler.sam_controler.model }
                 # offload.profile(pipe)
