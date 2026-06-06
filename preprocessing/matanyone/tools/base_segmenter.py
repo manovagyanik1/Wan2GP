@@ -109,6 +109,8 @@ def _patched_forward(self, x: torch.Tensor) -> torch.Tensor:
 
 def set_image_encoder_patch():
     """Apply VRAM optimizations to SAM image encoder blocks."""
+    if not torch.cuda.is_available():
+        return
     if not hasattr(image_encoder_block, "patched"):
         image_encoder_block.forward = _patched_forward
         image_encoder_block.patched = True 
